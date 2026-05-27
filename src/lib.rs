@@ -259,6 +259,85 @@ fn remove_dir_all(path: &Path) {
     let _ = Command::new("rm").args(["-rf", path.to_str().unwrap_or("")]).status();
 }
 
+/// Refresh the default branch of an existing bare repo from upstream so the
+/// caller's returned `head_sha` reflects the current upstream tip. UUID
+/// branches pushed by prior workflow runs are NOT touched (we fetch only the
+/// default branch by name) so the agentRun cache's stored branch refs stay
+/// reachable. Best-effort: a fetch failure is logged and ignored so the
+/// caller still gets the cached head_sha rather than a hard failure on
+/// network/auth hiccups.
+fn refresh_repo(github_ref: &str, dest: &Path) {
+    let dest_str = match dest.to_str() {
+        Some(s) => s,
+        None => return,
+    };
+    let symbolic = run_command(
+        &["git", "--git-dir", dest_str, "symbolic-ref", "HEAD"],
+        &[],
+    );
+    if !symbolic.status.success() {
+        return;
+    }
+    let symbolic_out = String::from_utf8_lossy(&symbolic.stdout).trim().to_string();
+    let default_branch = symbolic_out
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&symbolic_out)
+        .to_string();
+    if default_branch.is_empty() {
+        return;
+    }
+    let public_url = format!("https://github.com/{github_ref}.git");
+    let _ = run_command(
+        &[
+            "git",
+            "--git-dir",
+            dest_str,
+            "remote",
+            "set-url",
+            "origin",
+            &public_url,
+        ],
+        &[],
+    );
+    let refspec = format!("+refs/heads/{default_branch}:refs/heads/{default_branch}");
+    let token = github_token();
+    let fetch_result = if let Some(token) = token {
+        let header = format!("http.extraheader=AUTHORIZATION: bearer {token}");
+        run_command(
+            &[
+                "git",
+                "--git-dir",
+                dest_str,
+                "-c",
+                &header,
+                "fetch",
+                "origin",
+                &refspec,
+            ],
+            &[],
+        )
+    } else {
+        run_command(
+            &[
+                "git",
+                "--git-dir",
+                dest_str,
+                "fetch",
+                "origin",
+                &refspec,
+            ],
+            &[],
+        )
+    };
+    if !fetch_result.status.success() {
+        let detail = command_output_detail(&fetch_result);
+        eprintln!(
+            "git-daemon: refresh fetch failed for {github_ref} ({default_branch}): {}",
+            detail.chars().take(500).collect::<String>()
+        );
+    }
+}
+
 pub fn create_repo(config: &Config, raw_url: &str) -> Result<CreateRepoResponse, (u16, ErrorResponse)> {
     let github_ref = normalize_github_ref(raw_url).ok_or((
         400,
@@ -270,22 +349,36 @@ pub fn create_repo(config: &Config, raw_url: &str) -> Result<CreateRepoResponse,
         },
     ))?;
 
-    let repo_id = Uuid::new_v4().to_string();
+    // Deterministic repo_id derived from the normalized github_ref so repeated
+    // POSTs against the same target reuse the same repo dir. Enables the
+    // agentRun cache to find branch refs pushed by prior runs of the same
+    // target — without that reuse, every workflow run starts in an empty
+    // repo and prior-run branch UUIDs aren't reachable.
+    let repo_id = Uuid::new_v5(&Uuid::NAMESPACE_URL, github_ref.as_bytes()).to_string();
     let dest = config.base_dir.join(format!("{repo_id}.git"));
 
-    let clone_result = {
-        let _guard = CREATE_LOCK.lock().expect("create lock poisoned");
-        if dest.exists() {
-            return Err((
-                500,
-                ErrorResponse {
-                    error: "internal_error",
-                    detail: Some("repo id collision".to_string()),
-                },
-            ));
-        }
-        clone_repo(&github_ref, &dest)
-    };
+    let _guard = CREATE_LOCK.lock().expect("create lock poisoned");
+
+    if dest.exists() {
+        // Existing repo — refresh the default branch from upstream so head_sha
+        // reflects current upstream HEAD. Best-effort; on fetch failure we
+        // still return the cached head_sha (failure is logged to stderr).
+        refresh_repo(&github_ref, &dest);
+        let head_sha = resolve_head_sha(&dest).ok_or((
+            500,
+            ErrorResponse {
+                error: "internal_error",
+                detail: Some("could not resolve HEAD of existing repo".to_string()),
+            },
+        ))?;
+        return Ok(CreateRepoResponse {
+            repo_id: repo_id.clone(),
+            path: format!("/{repo_id}.git"),
+            head_sha,
+        });
+    }
+
+    let clone_result = clone_repo(&github_ref, &dest);
 
     if !clone_result.status.success() {
         if dest.is_dir() {
